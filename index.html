@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <title>Workout Program</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>Workout Program</h1>
+  </header>
+
+  <main id="app" aria-live="polite"></main>
+
+  <div id="rest" class="rest" hidden>
+    <span>Rest</span>
+    <strong id="rest-time">0:00</strong>
+    <button data-action="rest-add">+15s</button>
+    <button data-action="rest-skip">Skip</button>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <nav class="tabs" aria-label="Sections">
+    <button data-action="tab" data-tab="today">Today</button>
+    <button data-action="tab" data-tab="plans">Plans</button>
+    <button data-action="tab" data-tab="history">History</button>
+    <button data-action="tab" data-tab="progress">Progress</button>
+    <button data-action="tab" data-tab="settings">Settings</button>
+  </nav>
+
+  <script src="app.js"></script>
+</body>
+</html>
