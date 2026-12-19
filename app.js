@@ -1,3 +1,5 @@
+import { createClient } from '@supabase/supabase-js';
+
 'use strict';
 
 /* ---------- Helpers ---------- */
@@ -16,62 +18,33 @@ const fmtDate = (ts) => new Date(ts).toLocaleDateString(undefined, {
   weekday: 'short', month: 'short', day: 'numeric',
 });
 const fmtNum = (n) => Math.round(n).toLocaleString();
+const fmtMacro = (n) => Number(n).toFixed(1).replace(/\.0$/, '');
+const convertWeight = (weight, from, to) => (
+  from === to ? num(weight) : from === 'lb' ? num(weight) / 2.20462 : num(weight) * 2.20462
+);
 
 /* ---------- Built-in plans ---------- */
 const ex = (name, sets, reps) => ({ name, sets, reps: String(reps) });
 
 const BUILTIN_PLANS = [
   {
-    id: 'fullbody',
-    name: 'Beginner Full Body (3x/week)',
-    days: [
-      { name: 'Full Body A', exercises: [
-        ex('Back Squat', 3, 5), ex('Bench Press', 3, 5), ex('Barbell Row', 3, 5), ex('Plank (sec)', 3, 45),
-      ] },
-      { name: 'Full Body B', exercises: [
-        ex('Deadlift', 1, 5), ex('Overhead Press', 3, 5), ex('Pull-up', 3, 8), ex('Walking Lunge', 3, 10),
-      ] },
-    ],
-  },
-  {
-    id: 'ppl',
-    name: 'Push / Pull / Legs',
+    id: 'calisthenics',
+    name: 'Calisthenics Foundation',
     days: [
       { name: 'Push', exercises: [
-        ex('Bench Press', 4, '6-8'), ex('Overhead Press', 3, '8-10'), ex('Incline Dumbbell Press', 3, 10),
-        ex('Lateral Raise', 3, '12-15'), ex('Triceps Pushdown', 3, 12),
+        ex('Push-up', 4, '8-15'), ex('Pike Push-up', 3, '6-10'), ex('Dip', 3, '6-12'),
+        ex('Dumbbell Lateral Raise', 3, '12-15'), ex('Spiderman Push-up', 3, '8-12'),
       ] },
       { name: 'Pull', exercises: [
-        ex('Deadlift', 3, 5), ex('Pull-up', 3, 8), ex('Seated Cable Row', 3, 10),
-        ex('Face Pull', 3, 15), ex('Biceps Curl', 3, 12),
+        ex('Pull-up', 4, '5-10'), ex('Ring Row', 4, '8-12'), ex('Chin-up', 3, '6-10'),
+        ex('Dumbbell Biceps Curl', 3, '10-15'), ex('Band Face Pull', 3, '12-20'),
       ] },
-      { name: 'Legs', exercises: [
-        ex('Back Squat', 4, '6-8'), ex('Romanian Deadlift', 3, '8-10'), ex('Leg Press', 3, 12),
-        ex('Leg Curl', 3, 12), ex('Calf Raise', 4, 15),
+      { name: 'Strength & Skill', exercises: [
+        ex('Muscle-up progression', 4, 3), ex('Weighted Pull-up', 4, 5), ex('Ring Dip', 3, 8),
+        ex('Hanging Knee Raise', 3, 12), ex('Hollow Body Hold (sec)', 3, 30),
       ] },
-    ],
-  },
-  {
-    id: 'upperlower',
-    name: 'Upper / Lower (4x/week)',
-    days: [
-      { name: 'Upper', exercises: [
-        ex('Bench Press', 4, 6), ex('Barbell Row', 4, 8), ex('Overhead Press', 3, 8),
-        ex('Lat Pulldown', 3, 10), ex('Biceps Curl', 2, 12), ex('Overhead Triceps Extension', 2, 12),
-      ] },
-      { name: 'Lower', exercises: [
-        ex('Back Squat', 4, 6), ex('Romanian Deadlift', 3, 8), ex('Bulgarian Split Squat', 3, 10),
-        ex('Leg Curl', 3, 12), ex('Calf Raise', 3, 15),
-      ] },
-    ],
-  },
-  {
-    id: 'bodyweight',
-    name: 'Home Bodyweight',
-    days: [
-      { name: 'Bodyweight Circuit', exercises: [
-        ex('Push-up', 3, 15), ex('Bodyweight Squat', 3, 20), ex('Inverted Row', 3, 10),
-        ex('Glute Bridge', 3, 15), ex('Plank (sec)', 3, 45),
+      { name: 'Cindy · 20 min AMRAP', exercises: [
+        ex('Cindy rounds (5 pull-ups + 10 push-ups + 15 squats)', 1, 'rounds'),
       ] },
     ],
   },
@@ -83,12 +56,19 @@ const STORAGE_KEY = 'workout-program-v1';
 function defaultState() {
   return {
     plans: clone(BUILTIN_PLANS),
-    activePlanId: 'fullbody',
+    activePlanId: 'calisthenics',
     nextDay: {},
     sessions: [],
     current: null,
     unit: 'kg',
     restSeconds: 90,
+    profile: null,
+    foodEntries: [],
+    customFoods: [],
+    savedMeals: [],
+    mealPlan: null,
+    measurements: [],
+    activityLevel: 1.45,
   };
 }
 
@@ -101,15 +81,80 @@ function load() {
 }
 
 let state = load();
-const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+const SUPABASE_CONFIG = {
+  url: import.meta.env.VITE_SUPABASE_URL || '',
+  anonKey: import.meta.env.VITE_SUPABASE_ANON_KEY || '',
+};
+const backendConfigured = Boolean(
+  SUPABASE_CONFIG.url && SUPABASE_CONFIG.anonKey &&
+  !SUPABASE_CONFIG.url.includes('YOUR_') && !SUPABASE_CONFIG.anonKey.includes('YOUR_'),
+);
+if (backendConfigured) state = defaultState();
+const supabase = backendConfigured
+  ? createClient(SUPABASE_CONFIG.url, SUPABASE_CONFIG.anonKey)
+  : null;
+let currentUser = null;
+let authBusy = false;
+let authMode = new URLSearchParams(window.location.hash.slice(1)).get('type') === 'recovery'
+  ? 'update-password'
+  : 'login';
+let saveTimer = null;
+let backendError = '';
+const save = () => {
+  const cacheKey = currentUser ? `${STORAGE_KEY}:${currentUser.id}` : STORAGE_KEY;
+  localStorage.setItem(cacheKey, JSON.stringify(state));
+  if (!supabase || !currentUser) return;
+  const userId = currentUser.id;
+  const payload = clone(state);
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const { error: dataError } = await supabase.from('user_app_data').upsert({
+      user_id: userId,
+      payload,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'user_id' });
+    let profileError = null;
+    if (!dataError && payload.profile) {
+      const { error } = await supabase.from('profiles').upsert({
+        user_id: userId,
+        display_name: payload.profile.name,
+        age: payload.profile.age,
+        gender: payload.profile.gender,
+        height_cm: payload.profile.height,
+        weight_kg: payload.profile.weight,
+        goal: payload.profile.goal,
+        profile_data: payload.profile,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'user_id' });
+      profileError = error;
+    }
+    const error = dataError || profileError;
+    if (error) {
+      if (currentUser && currentUser.id === userId) {
+        backendError = error.message;
+        render();
+        toast('Cloud save failed. Your changes remain in this device cache.');
+      }
+    } else {
+      backendError = '';
+    }
+  }, 450);
+};
 
 // UI-only state (not persisted)
 const ui = {
-  tab: 'today',
+  tab: 'dashboard',
   selectedDay: null,
   editingPlan: null,
   progressExercise: null,
   expanded: new Set(),
+  authView: 'login',
+  foodResults: [],
+  foodSearch: '',
+  foodBusy: false,
+  photos: [],
+  photosBusy: false,
+  photosLoadedFor: null,
 };
 
 const activePlan = () => state.plans.find((p) => p.id === state.activePlanId) || state.plans[0];
@@ -119,7 +164,8 @@ function lastPerformance(name) {
   for (let i = state.sessions.length - 1; i >= 0; i--) {
     const e = state.sessions[i].exercises.find((x) => x.name === name);
     if (e && e.sets.length) {
-      return e.sets.reduce((best, s) => (num(s.weight) > num(best.weight) ? s : best), e.sets[0]);
+      const best = e.sets.reduce((currentBest, set) => (num(set.weight) > num(currentBest.weight) ? set : currentBest), e.sets[0]);
+      return { ...best, unit: state.sessions[i].unit || state.unit };
     }
   }
   return null;
@@ -140,41 +186,77 @@ function startWorkout(plan, dayIdx) {
         name: e.name,
         target: `${e.sets} × ${e.reps}`,
         sets: Array.from({ length: Math.max(1, e.sets) }, () => ({
-          weight: last ? last.weight : '',
+          weight: last && num(last.weight) > 0 ? Number(convertWeight(last.weight, last.unit, state.unit).toFixed(2)) : '',
           reps,
+          rpe: '',
+          restSeconds: state.restSeconds,
           done: false,
         })),
       };
     }),
+    notes: '',
+    cindyRounds: '',
+    cindyExtraReps: '',
+    unit: state.unit,
+    cindyEnd: /cindy/i.test(day.name) ? Date.now() + 20 * 60 * 1000 : null,
   };
   save();
 }
 
 function finishWorkout() {
   const cur = state.current;
+  if (/cindy/i.test(cur.dayName)) {
+    const rounds = Number(cur.cindyRounds);
+    const extra = Number(cur.cindyExtraReps);
+    if (cur.cindyRounds === '' || cur.cindyExtraReps === '' ||
+        !Number.isInteger(rounds) || rounds < 0 || !Number.isInteger(extra) || extra < 0 || extra > 29) {
+      toast('Enter completed Cindy rounds and 0–29 additional reps before finishing.');
+      return;
+    }
+  }
+  const invalidSet = cur.exercises.some((exercise) => exercise.sets.some((set) => (
+    set.done && (
+      num(set.weight) < 0 || num(set.reps) < 0 ||
+      (set.rpe !== '' && (num(set.rpe) < 1 || num(set.rpe) > 10))
+    )
+  )));
+  if (invalidSet) {
+    toast('Check completed sets: weight and reps must be non-negative and RPE must be 1–10.');
+    return;
+  }
   const exercises = cur.exercises
-    .map((e) => ({ name: e.name, sets: e.sets.filter((s) => s.done).map(({ weight, reps }) => ({ weight: num(weight), reps: num(reps) })) }))
+    .map((e) => ({ name: e.name, sets: e.sets.filter((s) => s.done).map(({ weight, reps, rpe, restSeconds }) => ({ weight: num(weight), reps: num(reps), rpe: num(rpe), restSeconds: num(restSeconds) })) }))
     .filter((e) => e.sets.length);
 
   if (!exercises.length) {
     if (!confirm('No sets are ticked as done. Discard this workout?')) return;
     state.current = null;
+    stopAmrapTimer();
     save();
     render();
     return;
   }
 
-  state.sessions.push({
+  const savedSession = {
     id: cur.id,
-    date: cur.start,
+    date: cur.date || cur.start,
     end: Date.now(),
     planId: cur.planId,
     dayName: cur.dayName,
+    unit: cur.unit || state.unit,
     exercises,
-  });
+    notes: cur.notes || '',
+    cindyRounds: cur.cindyRounds === '' ? null : num(cur.cindyRounds),
+    cindyExtraReps: cur.cindyExtraReps === '' ? null : num(cur.cindyExtraReps),
+  };
+  const previousIndex = state.sessions.findIndex((session) => session.id === cur.id);
+  const isEditing = previousIndex >= 0;
+  if (isEditing) state.sessions[previousIndex] = savedSession;
+  else state.sessions.push(savedSession);
   const plan = state.plans.find((p) => p.id === cur.planId);
-  if (plan) state.nextDay[plan.id] = (cur.dayIdx + 1) % plan.days.length;
+  if (!isEditing && plan && plan.days.length) state.nextDay[plan.id] = (cur.dayIdx + 1) % plan.days.length;
   state.current = null;
+  stopAmrapTimer();
   ui.selectedDay = null;
   save();
   stopRest();
@@ -183,14 +265,47 @@ function finishWorkout() {
   render();
 }
 
-const sessionVolume = (s) => s.exercises.reduce(
-  (t, e) => t + e.sets.reduce((a, set) => a + num(set.weight) * num(set.reps), 0), 0,
+const sessionVolume = (s, unit = state.unit) => s.exercises.reduce(
+  (t, e) => t + e.sets.reduce((a, set) => a + convertWeight(set.weight, s.unit || unit, unit) * num(set.reps), 0), 0,
 );
 const sessionSets = (s) => s.exercises.reduce((t, e) => t + e.sets.length, 0);
 const e1rm = (w, r) => (r <= 1 ? w : w * (1 + r / 30)); // Epley
 
 /* ---------- Rest timer ---------- */
 const rest = { end: 0, interval: null };
+const amrapClock = { interval: null, warned: false };
+
+function updateAmrapTimer() {
+  const timer = $('#amrap-time');
+  if (!timer || !state.current || !state.current.cindyEnd) {
+    clearInterval(amrapClock.interval);
+    amrapClock.interval = null;
+    return;
+  }
+  const seconds = Math.max(0, Math.ceil((state.current.cindyEnd - Date.now()) / 1000));
+  timer.textContent = fmtTime(seconds);
+  if (seconds === 0) {
+    clearInterval(amrapClock.interval);
+    amrapClock.interval = null;
+    if (!amrapClock.warned) {
+      amrapClock.warned = true;
+      toast('Cindy time is up. Save your score.');
+    }
+  }
+}
+
+function startAmrapTimer() {
+  if (!state.current || !state.current.cindyEnd) return;
+  amrapClock.warned = false;
+  clearInterval(amrapClock.interval);
+  amrapClock.interval = setInterval(updateAmrapTimer, 1000);
+  updateAmrapTimer();
+}
+
+function stopAmrapTimer() {
+  clearInterval(amrapClock.interval);
+  amrapClock.interval = null;
+}
 
 function startRest(seconds) {
   rest.end = Date.now() + seconds * 1000;
@@ -227,6 +342,271 @@ function toast(msg) {
 }
 
 /* ---------- Views ---------- */
+function macroTargets() {
+  const p = state.profile;
+  if (!p) return { calories: 0, protein: 0, carbs: 0, fat: 0, bmr: 0, tdee: 0 };
+  const weight = num(p.weight);
+  const height = num(p.height);
+  const age = num(p.age);
+  const sexOffset = p.gender === 'male' ? 5 : p.gender === 'female' ? -161 : -78;
+  const bmr = Math.max(0, 10 * weight + 6.25 * height - 5 * age + sexOffset);
+  const tdee = bmr * num(state.activityLevel || 1.45);
+  const adjustment = p.goal === 'fat_loss' ? -350 : p.goal === 'muscle_gain' ? 200 : 0;
+  const calories = Math.max(1200, Math.round(tdee + adjustment));
+  const protein = Math.round(weight * 1.8);
+  const fat = Math.round(weight * 0.8);
+  return { bmr: Math.round(bmr), tdee: Math.round(tdee), calories, protein, fat, carbs: Math.max(0, Math.round((calories - protein * 4 - fat * 9) / 4)) };
+}
+
+function dayFoods(date = new Date().toISOString().slice(0, 10)) {
+  return state.foodEntries.filter((entry) => entry.date === date);
+}
+
+function nutritionTotals(entries) {
+  return entries.reduce((sum, item) => {
+    ['calories', 'protein', 'carbs', 'fat'].forEach((key) => { sum[key] += num(item[key]); });
+    return sum;
+  }, { calories: 0, protein: 0, carbs: 0, fat: 0 });
+}
+
+function macroBar(label, amount, target, unit) {
+  const pct = target ? Math.min(100, amount / target * 100) : 0;
+  return `<div class="macro-row"><div class="row between"><span>${label}</span><span>${fmtNum(amount)} / ${fmtNum(target)} ${unit}</span></div><div class="progress-track"><span style="width:${pct}%"></span></div></div>`;
+}
+
+function viewAuth() {
+  const isRecovery = authMode === 'recovery';
+  const isPasswordUpdate = authMode === 'update-password';
+  return `<section class="auth-shell"><form class="auth-card" id="auth-form">
+    <div class="eyebrow">CALISTHENICS · NUTRITION · PROGRESS</div><h1>${isRecovery ? 'Reset password' : isPasswordUpdate ? 'Choose a new password' : authMode === 'signup' ? 'Create account' : 'Welcome back'}</h1>
+    <p class="muted">${isRecovery ? 'We’ll email you a secure password reset link.' : isPasswordUpdate ? 'Use at least 8 characters for your new password.' : 'Your training data is private to your account.'}</p>
+    ${!isPasswordUpdate ? '<label>Email<input name="email" type="email" autocomplete="email" required></label>' : ''}
+    ${!isRecovery ? `<label>${isPasswordUpdate ? 'New password' : 'Password'}<input name="password" type="password" autocomplete="${isPasswordUpdate ? 'new-password' : 'current-password'}" minlength="8" required></label>` : ''}
+    ${backendError ? `<p class="error">${esc(backendError)}</p>` : ''}
+    <button class="primary block" type="submit" ${authBusy ? 'disabled' : ''}>${authBusy ? 'Please wait…' : isRecovery ? 'Send reset link' : isPasswordUpdate ? 'Update password' : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
+    <div class="auth-links">${isRecovery || isPasswordUpdate ? '<button type="button" class="link-button" data-action="auth-mode" data-mode="login">Back to sign in</button>' : authMode === 'signup' ? '<button type="button" class="link-button" data-action="auth-mode" data-mode="login">Already have an account? Sign in</button>' : '<button type="button" class="link-button" data-action="auth-mode" data-mode="signup">Create an account</button><button type="button" class="link-button" data-action="auth-mode" data-mode="recovery">Forgot password?</button>'}</div>
+  </form></section>`;
+}
+
+function profileForm(profile = {}) {
+  return `<div class="form-grid">
+    <label>Name<input name="name" value="${esc(profile.name || '')}" required maxlength="80"></label>
+    <label>Age<input name="age" type="number" min="13" max="100" value="${esc(profile.age || '')}" required></label>
+    <label>Gender for BMR estimate<select name="gender" required><option value="">Select</option><option value="female" ${profile.gender === 'female' ? 'selected' : ''}>Female</option><option value="male" ${profile.gender === 'male' ? 'selected' : ''}>Male</option><option value="other" ${profile.gender === 'other' ? 'selected' : ''}>Other / prefer not to say</option></select></label>
+    <label>Height (cm)<input name="height" type="number" min="100" max="250" value="${esc(profile.height || '')}" required></label>
+    <label>Weight (kg)<input name="weight" type="number" min="30" max="300" step="0.1" value="${esc(profile.weight || '')}" required></label>
+    <label>Goal<select name="goal"><option value="fat_loss" ${profile.goal === 'fat_loss' ? 'selected' : ''}>Fat loss</option><option value="muscle_gain" ${profile.goal === 'muscle_gain' ? 'selected' : ''}>Muscle gain</option><option value="maintenance" ${!profile.goal || profile.goal === 'maintenance' ? 'selected' : ''}>Maintenance</option><option value="performance" ${profile.goal === 'performance' ? 'selected' : ''}>Athletic performance</option></select></label>
+    <label>Training experience<select name="experience"><option value="beginner" ${profile.experience === 'beginner' ? 'selected' : ''}>Beginner</option><option value="intermediate" ${profile.experience === 'intermediate' ? 'selected' : ''}>Intermediate</option><option value="advanced" ${profile.experience === 'advanced' ? 'selected' : ''}>Advanced</option></select></label>
+    <label>Weekly training frequency<select name="frequency"><option value="1-2" ${profile.frequency === '1-2' ? 'selected' : ''}>1–2 days</option><option value="3-4" ${!profile.frequency || profile.frequency === '3-4' ? 'selected' : ''}>3–4 days</option><option value="5-6" ${profile.frequency === '5-6' ? 'selected' : ''}>5–6 days</option><option value="7" ${profile.frequency === '7' ? 'selected' : ''}>7 days</option></select></label>
+    <label>Pull-ups (current max)<input name="pullups" type="number" min="0" max="200" value="${esc(profile.pullups ?? '')}"></label>
+    <label>Push-ups (current max)<input name="pushups" type="number" min="0" max="300" value="${esc(profile.pushups ?? '')}"></label>
+    <label>Dips (current max)<input name="dips" type="number" min="0" max="200" value="${esc(profile.dips ?? '')}"></label>
+    <label>Diet preferences / restrictions<input name="diet" value="${esc(profile.diet || '')}" placeholder="e.g. vegetarian, lactose-free"></label>
+    <label>Equipment<input name="equipment" value="${esc(profile.equipment || 'Pull-up bar, dip bars, parallettes, rings, resistance bands, adjustable dumbbells')}"></label>
+  </div>`;
+}
+
+function viewOnboarding() {
+  return `<div class="onboarding"><div class="eyebrow">STEP 1 · PERSONALIZE YOUR PLAN</div><h2>Start with your baseline.</h2><p class="muted">Your profile powers calorie estimates and training recommendations. You can update it any time.</p><form id="profile-form" class="card">${profileForm()}<button class="primary block" type="submit">Save profile & continue</button></form></div>`;
+}
+
+function recommendation(name) {
+  if (/cindy/i.test(name)) {
+    const attempts = state.sessions.filter((session) => /cindy/i.test(session.dayName));
+    if (!attempts.length) return 'Log a 20-minute Cindy score to set your baseline.';
+    const latest = attempts[attempts.length - 1];
+    const score = num(latest.cindyRounds) * 30 + num(latest.cindyExtraReps);
+    if (attempts.length > 1) {
+      const previous = attempts[attempts.length - 2];
+      const previousScore = num(previous.cindyRounds) * 30 + num(previous.cindyExtraReps);
+      if (score < previousScore) return 'Your last Cindy score dipped. Repeat the same pace next attempt and prioritize recovery.';
+    }
+    return `Most recent result: ${latest.cindyRounds} rounds + ${latest.cindyExtraReps || 0} reps. Aim for a small, controlled improvement next time.`;
+  }
+  const history = [];
+  for (const session of state.sessions) {
+    const exercise = session.exercises.find((item) => item.name.toLowerCase() === name.toLowerCase());
+    if (exercise && exercise.sets.length) history.push({ session, exercise });
+  }
+  if (!history.length) return 'Log a baseline workout to receive a data-based target.';
+  const latest = history[history.length - 1];
+  const sets = latest.exercise.sets;
+  const avgReps = sets.reduce((sum, set) => sum + num(set.reps), 0) / sets.length;
+  const avgRpe = sets.reduce((sum, set) => sum + num(set.rpe || 7), 0) / sets.length;
+  const score = (entry) => Math.max(...entry.exercise.sets.map((set) => (
+    num(set.weight) > 0 ? e1rm(convertWeight(set.weight, entry.session.unit || state.unit, state.unit), num(set.reps)) : num(set.reps)
+  )));
+  if (history.length > 1 && score(latest) < score(history[history.length - 2]) * 0.9) {
+    return 'Performance dipped more than 10% from your previous session. Repeat an easier target or reduce one set and prioritize recovery.';
+  }
+  if (avgRpe >= 9.5) return `Keep the same target next time; recent effort averaged RPE ${avgRpe.toFixed(1)}.`;
+  if (sets.some((set) => num(set.weight) > 0) && avgRpe <= 7 && sets.length >= 3) {
+    const topWeight = Math.max(...sets.map((set) => num(set.weight)));
+    const increment = Math.max(0.5, Math.round(topWeight * 0.025 * 2) / 2);
+    return `Keep reps steady and consider adding only ${increment} ${state.unit} next time; the logged sets averaged RPE ${avgRpe.toFixed(1)}.`;
+  }
+  if (avgRpe <= 8 && sets.length >= 3) return `Try +1 rep per set (about ${Math.round(avgReps) + 1} reps); recent sets averaged RPE ${avgRpe.toFixed(1)}.`;
+  return `Repeat about ${Math.round(avgReps)} reps per set and aim for a slightly easier effort.`;
+}
+
+function recentPersonalRecords(limit = 3) {
+  const bestByExercise = new Map();
+  const records = [];
+  for (const session of state.sessions) {
+    for (const exercise of session.exercises) {
+      for (const set of exercise.sets) {
+        if (/cindy/i.test(exercise.name)) continue;
+        const score = num(set.weight) > 0
+          ? e1rm(convertWeight(set.weight, session.unit || state.unit, state.unit), num(set.reps))
+          : num(set.reps);
+        const recordKey = `${exercise.name}:${num(set.weight) > 0 ? 'weighted' : 'bodyweight'}`;
+        const previousBest = bestByExercise.get(recordKey) || 0;
+        if (score > previousBest) {
+          bestByExercise.set(recordKey, score);
+          records.push({
+            name: exercise.name,
+            weight: convertWeight(set.weight, session.unit || state.unit, state.unit),
+            reps: num(set.reps),
+            date: session.date, score,
+          });
+        }
+      }
+    }
+  }
+  return records.slice(-limit).reverse();
+}
+
+function viewDashboard() {
+  const name = state.profile.name.split(' ')[0];
+  const targets = macroTargets();
+  const totals = nutritionTotals(dayFoods());
+  const week = state.sessions.filter((session) => session.date >= Date.now() - 7 * 864e5).length;
+  const weeklyGoal = state.profile.frequency === '7' ? 7
+    : state.profile.frequency === '5-6' ? 5
+      : state.profile.frequency === '1-2' ? 2 : 4;
+  const plan = activePlan();
+  const dayIndex = plan.days.length ? (state.nextDay[plan.id] || 0) % plan.days.length : 0;
+  const nextDay = plan.days[dayIndex] || { name: 'No workout scheduled', exercises: [] };
+  const latestWeight = state.measurements.length ? state.measurements[state.measurements.length - 1].weight : state.profile.weight;
+  const cindy = state.sessions.filter((session) => /cindy/i.test(session.dayName));
+  const cindyBest = cindy.reduce((best, session) => {
+    const rounds = num(session.cindyRounds ?? session.exercises[0]?.sets[0]?.reps);
+    const extra = num(session.cindyExtraReps);
+    return rounds + extra / 30 > best.rounds + best.extra / 30
+      ? { rounds, extra }
+      : best;
+  }, { rounds: 0, extra: 0 });
+  const recent = [...state.sessions].reverse().slice(0, 3);
+  const records = recentPersonalRecords();
+  const suggestion = plan.days[dayIndex]?.exercises[0] || { name: 'Your next exercise' };
+  return `<div class="dashboard-head"><div><div class="eyebrow">YOUR TRAINING SYSTEM</div><h2>Good to see you, ${esc(name)}.</h2><p class="muted">Small, consistent progress compounds.</p></div><button class="primary" data-action="start">${state.current ? 'Resume session' : 'Start session'}</button></div>
+    <div class="dashboard-grid">
+      <div class="feature-card"><div class="eyebrow">UP NEXT</div><h3>${esc(nextDay.name)}</h3><p class="muted">${nextDay.exercises.length} movements · Your next planned session</p><button class="small" data-action="tab" data-tab="today">View workout →</button></div>
+      <div class="stat"><b>${esc(String(latestWeight))}<small> kg</small></b><span>Current body weight</span></div>
+      <div class="stat"><b>${week}<small> / ${weeklyGoal}</small></b><span>Sessions · last 7 days</span></div>
+      <div class="stat"><b>${fmtNum(totals.calories)}<small> kcal</small></b><span>Calories today · ${targets.calories} target</span></div>
+    </div>
+    <div class="dashboard-grid dashboard-lower">
+      <section class="card"><div class="row between"><h3>Today's nutrition</h3><button class="small" data-action="tab" data-tab="nutrition">Log food</button></div>
+        ${macroBar('Protein', totals.protein, targets.protein, 'g')}${macroBar('Carbohydrates', totals.carbs, targets.carbs, 'g')}${macroBar('Fat', totals.fat, targets.fat, 'g')}
+      </section>
+      <section class="card"><div class="row between"><h3>Next target</h3><span class="badge">Based on your logs</span></div><p><b>${esc(suggestion.name)}</b></p><p class="muted small">${esc(recommendation(suggestion.name))}</p><p class="muted small">Cindy best: ${cindyBest.rounds ? `${cindyBest.rounds} rounds + ${cindyBest.extra} reps` : 'Not logged yet'}</p></section>
+      <section class="card"><h3>Recent personal records</h3>${records.length ? `<ul class="plain">${records.map((record) => `<li><span>${esc(record.name)}</span><span class="muted small">${record.weight ? `${record.weight} ${state.unit} × ` : ''}${record.reps} reps</span></li>`).join('')}</ul>` : '<p class="muted small">Personal records will appear as you log new bests.</p>'}</section>
+      <section class="card"><h3>Recent sessions</h3>${recent.length ? `<ul class="plain">${recent.map((session) => `<li><span>${esc(session.dayName)}</span><span class="muted small">${fmtDate(session.date)}</span></li>`).join('')}</ul>` : '<p class="muted small">Your completed sessions will show up here.</p>'}</section>
+    </div>`;
+}
+
+async function searchFoods(query) {
+  ui.foodBusy = true;
+  ui.foodSearch = query;
+  render();
+  try {
+    const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=8&fields=product_name,nutriments`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Food database request failed (${response.status}).`);
+    const data = await response.json();
+    ui.foodResults = (data.products || []).filter((item) => item.product_name && item.nutriments && Number.isFinite(Number(item.nutriments['energy-kcal_100g'] ?? item.nutriments['energy-kcal_value'])));
+    if (!ui.foodResults.length) toast('No foods with complete nutrition data found.');
+  } catch (error) {
+    toast(error.message || 'Could not search the food database.');
+  } finally {
+    ui.foodBusy = false;
+    render();
+  }
+}
+
+function viewNutrition() {
+  const date = $('#nutrition-date')?.value || new Date().toISOString().slice(0, 10);
+  const entries = dayFoods(date);
+  const totals = nutritionTotals(entries);
+  const targets = macroTargets();
+  const results = ui.foodResults.map((item, index) => {
+    const n = item.nutriments;
+    const food = {
+      name: item.product_name,
+      calories: Number(n['energy-kcal_100g'] ?? n['energy-kcal_value']) || 0,
+      protein: Number(n.proteins_100g) || 0,
+      carbs: Number(n.carbohydrates_100g) || 0,
+      fat: Number(n.fat_100g) || 0,
+      source: 'Open Food Facts',
+    };
+    return `<div class="food-result"><div><b>${esc(food.name)}</b><div class="muted small">Per 100 g · ${fmtMacro(food.calories)} kcal · P ${fmtMacro(food.protein)} g · C ${fmtMacro(food.carbs)} g · F ${fmtMacro(food.fat)} g · Open Food Facts</div></div><button class="small primary" data-action="log-food" data-result="${index}">Add</button></div>`;
+  }).join('');
+  const meals = ['Breakfast', 'Lunch', 'Dinner', 'Snack'];
+  const mealCards = meals.map((meal) => {
+    const foodItems = entries.filter((entry) => entry.meal === meal);
+    return `<div class="card"><div class="row between"><h3>${meal}</h3>${foodItems.length ? `<button class="small" data-action="save-meal" data-meal="${meal}">Save meal</button>` : ''}</div>${foodItems.length ? `<ul class="plain">${foodItems.map((item) => `<li><span>${esc(item.name)} <span class="muted small">${item.grams} g · ${Math.round(item.calories)} kcal</span></span><span class="row"><button class="small" data-action="edit-food" data-id="${item.id}" aria-label="Edit ${esc(item.name)}">Edit</button><button class="small ghost danger" data-action="delete-food" data-id="${item.id}" aria-label="Remove ${esc(item.name)}">Remove</button></span></li>`).join('')}</ul>` : '<p class="muted small">Nothing logged here yet.</p>'}</div>`;
+  }).join('');
+  const savedMealsMarkup = state.savedMeals.length
+    ? `<div class="card"><h3>Saved meals</h3>${state.savedMeals.map((meal) => `<div class="food-result"><span><b>${esc(meal.name)}</b><span class="muted small"> · ${meal.items.length} foods</span></span><span class="row"><button class="small primary" data-action="use-saved-meal" data-id="${meal.id}">Log meal</button><button class="small ghost danger" data-action="delete-saved-meal" data-id="${meal.id}">Delete</button></span></div>`).join('')}</div>`
+    : '';
+  const planSlots = ['Breakfast', 'Lunch', 'Dinner', 'Snack'];
+  const plannedMeals = state.mealPlan
+    ? planSlots.flatMap((slot) => {
+      const saved = state.savedMeals.find((meal) => meal.id === state.mealPlan[slot]);
+      return saved ? saved.items : [];
+    })
+    : [];
+  const plannedTotals = nutritionTotals(plannedMeals);
+  const mealPlanMarkup = `<div class="card"><h3>Meal plan builder</h3><p class="muted small">Compose a plan from saved meals. Values come from their logged food data; custom entries remain estimates. Replace a selection to make a substitution.</p><form id="meal-plan-form" class="form-grid">${planSlots.map((slot) => `<label>${slot}<select name="${slot}"><option value="">No meal selected</option>${state.savedMeals.map((meal) => `<option value="${meal.id}" ${state.mealPlan && state.mealPlan[slot] === meal.id ? 'selected' : ''}>${esc(meal.name)}</option>`).join('')}</select></label>`).join('')}<button class="primary" type="submit" ${state.savedMeals.length ? '' : 'disabled'}>Build / update plan</button></form>${state.mealPlan ? `<div class="meal-plan-summary"><p><b>${fmtNum(plannedTotals.calories)} kcal</b> · ${fmtNum(plannedTotals.protein)} g protein · ${fmtNum(plannedTotals.carbs)} g carbs · ${fmtNum(plannedTotals.fat)} g fat</p>${macroBar('Calories', plannedTotals.calories, targets.calories, 'kcal')}${macroBar('Protein', plannedTotals.protein, targets.protein, 'g')}</div>` : '<p class="muted small">Save one or more logged meals first to build a plan.</p>'}</div>`;
+  const weekStart = new Date();
+  weekStart.setDate(weekStart.getDate() - 6);
+  const weekKey = weekStart.toISOString().slice(0, 10);
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const weekEntries = state.foodEntries.filter((entry) => entry.date >= weekKey && entry.date <= todayKey);
+  const weeklyTotals = nutritionTotals(weekEntries);
+  const loggedDays = new Set(weekEntries.map((entry) => entry.date)).size;
+  return `<h2>Nutrition</h2><p class="muted">BMR uses Mifflin–St Jeor (male +5, female −161; the other/prefer-not-to-say option uses their midpoint). TDEE applies your selected activity multiplier. Protein target is 1.8 g/kg, fat 0.8 g/kg, and carbs use remaining calories; fat-loss and muscle-gain goals adjust calories by −350/+200 kcal. Estimates only—not medical advice.</p>
+    <div class="stats"><div class="stat"><b>${targets.calories}</b><span>Daily kcal target</span></div><div class="stat"><b>${targets.bmr}</b><span>Estimated BMR</span></div><div class="stat"><b>${targets.tdee}</b><span>Estimated TDEE</span></div></div>
+    <div class="card"><label>Log date<input id="nutrition-date" type="date" value="${esc(date)}" data-bind="nutrition-date"></label>
+      ${macroBar('Calories', totals.calories, targets.calories, 'kcal')}${macroBar('Protein', totals.protein, targets.protein, 'g')}${macroBar('Carbs', totals.carbs, targets.carbs, 'g')}${macroBar('Fat', totals.fat, targets.fat, 'g')}
+      <p class="muted small">Remaining today: ${Math.max(0, targets.calories - Math.round(totals.calories))} kcal · ${Math.max(0, targets.protein - Math.round(totals.protein))} g protein</p>
+    </div>
+    <div class="card"><h3>Last 7 days</h3><p class="muted small">Logged ${loggedDays} of 7 days · daily average across logged entries: ${loggedDays ? `${fmtNum(weeklyTotals.calories / loggedDays)} kcal, ${fmtNum(weeklyTotals.protein / loggedDays)} g protein` : 'No food entries yet'}.</p></div>
+    <div class="card"><h3>Find a food</h3><form id="food-search-form" class="row"><input class="grow" name="query" placeholder="Search Open Food Facts" value="${esc(ui.foodSearch)}" required><button class="primary" type="submit" ${ui.foodBusy ? 'disabled' : ''}>${ui.foodBusy ? 'Searching…' : 'Search'}</button></form>
+      <div class="form-inline"><label>Amount (g)<input id="food-grams" type="number" value="100" min="1" max="5000"></label><label>Meal<select id="food-meal">${meals.map((meal) => `<option>${meal}</option>`).join('')}</select></label></div>
+      ${results || '<p class="muted small" style="margin-top:10px">Nutrition values from the food database are shown per 100 g; logging scales from that verified label data.</p>'}
+    </div>
+    <div class="card"><h3>Add custom food</h3><form id="custom-food-form" class="form-grid">
+      <label>Food name<input name="name" required></label><label>Calories / 100 g<input name="calories" type="number" min="0" step="0.1" required></label>
+      <label>Protein / 100 g<input name="protein" type="number" min="0" step="0.1" required></label><label>Carbs / 100 g<input name="carbs" type="number" min="0" step="0.1" required></label>
+      <label>Fat / 100 g<input name="fat" type="number" min="0" step="0.1" required></label><label>Amount (g)<input name="grams" type="number" min="1" value="100" required></label>
+      <label>Meal<select name="meal">${meals.map((meal) => `<option>${meal}</option>`).join('')}</select></label><button class="primary" type="submit">Save & log custom food</button>
+    </form></div>
+    ${mealCards}${savedMealsMarkup}${mealPlanMarkup}`;
+}
+
+function viewProfile() {
+  const targets = macroTargets();
+  const latest = state.measurements[state.measurements.length - 1];
+  return `<h2>Profile & settings</h2><div class="card"><h3>Personal details</h3><form id="profile-form">${profileForm(state.profile)}<button class="primary" type="submit">Save profile</button></form></div>
+    <div class="card"><h3>Calorie estimate settings</h3><p class="muted small">BMR: ${targets.bmr} kcal · TDEE: ${targets.tdee} kcal. Daily goal adjustment: ${state.profile.goal === 'fat_loss' ? '−350 kcal' : state.profile.goal === 'muscle_gain' ? '+200 kcal' : 'maintenance'}.</p><label>Activity multiplier<select data-bind="activity-level"><option value="1.2" ${state.activityLevel === 1.2 ? 'selected' : ''}>Mostly sedentary · 1.20</option><option value="1.375" ${state.activityLevel === 1.375 ? 'selected' : ''}>Light activity · 1.375</option><option value="1.45" ${state.activityLevel === 1.45 ? 'selected' : ''}>Moderate activity · 1.45</option><option value="1.55" ${state.activityLevel === 1.55 ? 'selected' : ''}>Active · 1.55</option><option value="1.725" ${state.activityLevel === 1.725 ? 'selected' : ''}>Very active · 1.725</option></select></label></div>
+    <div class="card"><h3>Body measurements</h3><form id="measurement-form" class="form-inline"><label>Weight (kg)<input name="weight" type="number" min="30" max="300" step="0.1" required value="${latest ? latest.weight : ''}"></label><label>Waist (cm)<input name="waist" type="number" min="30" max="250" step="0.1"></label><button class="primary" type="submit">Save measurement</button></form><p class="muted small">Current logged weight: ${latest ? `${latest.weight} kg · ${fmtDate(latest.date)}` : 'No measurements logged yet.'}</p></div>
+    ${currentUser ? `<div class="card"><h3>Private progress photos</h3><form id="photo-form" class="form-inline"><label>Photo (image, up to 10 MB)<input name="photo" type="file" accept="image/*" required></label><label>Note (optional)<input name="notes" maxlength="160" placeholder="e.g. relaxed front pose"></label><button class="primary" type="submit">Upload photo</button></form><div class="photo-grid">${ui.photosBusy ? '<p class="muted small">Loading private photos…</p>' : ui.photos.length ? ui.photos.map((photo) => `<article class="photo-card"><img src="${esc(photo.url)}" alt="${esc(photo.notes || 'Progress photo')}"><div class="row between"><span class="muted small">${fmtDate(new Date(`${photo.captured_at}T12:00:00`).getTime())}${photo.notes ? ` · ${esc(photo.notes)}` : ''}</span><button class="small danger" data-action="delete-photo" data-id="${photo.id}" data-path="${esc(photo.storage_path)}">Delete</button></div></article>`).join('') : '<p class="muted small">No progress photos yet. Photos are kept in a private Supabase bucket.</p>'}</div></div>` : ''}
+    <div class="card"><h3>Training preferences</h3><div class="form-inline"><label>Weight unit<select data-bind="unit"><option value="kg" ${state.unit === 'kg' ? 'selected' : ''}>kg</option><option value="lb" ${state.unit === 'lb' ? 'selected' : ''}>lb</option></select></label><label>Rest timer (seconds)<input type="number" min="0" step="15" value="${state.restSeconds}" data-bind="rest"></label></div></div>
+    <div class="card"><h3>Account & data</h3><p class="muted small">${currentUser ? `Signed in as ${esc(currentUser.email)}. Your data syncs to your private Supabase account.` : 'Local-only mode: data stays in this browser.'}</p><div class="row wrap"><button data-action="export">Export backup</button><button data-action="import">Import backup</button>${currentUser ? '<button class="danger" data-action="logout">Sign out</button>' : ''}<button class="danger" data-action="reset">Reset all app data</button></div><input type="file" id="import-file" accept="application/json" hidden></div>`;
+}
+
 function viewToday() {
   if (state.current) return viewSession();
   const plan = activePlan();
@@ -244,16 +624,18 @@ function viewToday() {
 
   const list = day.exercises.map((e) => {
     const last = lastPerformance(e.name);
-    const lastTxt = last ? `last: ${last.weight || 'BW'}${last.weight ? ' ' + state.unit : ''} × ${last.reps}` : '';
+    const lastTxt = last ? `last: ${last.weight || 'BW'}${last.weight ? ' ' + last.unit : ''} × ${last.reps}` : '';
     return `<li><span>${esc(e.name)} <span class="muted small">${lastTxt}</span></span><span class="muted">${e.sets} × ${esc(e.reps)}</span></li>`;
   }).join('');
 
   return `
     <p class="muted small">Plan: ${esc(plan.name)}</p>
     <div class="chips">${chips}</div>
+    <div class="row wrap" style="margin-bottom:10px"><button class="small" data-action="tab" data-tab="plans">Customize training plan</button></div>
     <div class="card">
       <h2>${esc(day.name)}</h2>
       <ul class="plain">${list || '<li class="muted">No exercises in this day.</li>'}</ul>
+      ${day.exercises.length ? `<p class="muted small">${esc(recommendation(day.exercises[0].name))}</p>` : ''}
     </div>
     <button class="primary block" data-action="start" ${day.exercises.length ? '' : 'disabled'}>Start workout</button>
   `;
@@ -262,13 +644,20 @@ function viewToday() {
 function viewSession() {
   const cur = state.current;
   const mins = Math.floor((Date.now() - cur.start) / 60000);
+  const isCindy = /cindy/i.test(cur.dayName);
   const cards = cur.exercises.map((e, ei) => {
+    const previous = lastPerformance(e.name);
+    const previousText = previous
+      ? `Previous best set: ${previous.weight ? `${Number(convertWeight(previous.weight, previous.unit, cur.unit || state.unit).toFixed(1))} ${cur.unit || state.unit}` : 'bodyweight'} × ${previous.reps}. ${recommendation(e.name)}`
+      : 'No previous performance recorded yet.';
     const rows = e.sets.map((s, si) => `
       <span class="num">${si + 1}</span>
       <input class="${s.done ? 'set-done' : ''}" type="number" inputmode="decimal" min="0" step="0.5"
-        placeholder="${state.unit}" value="${esc(s.weight)}" data-bind="weight" data-ex="${ei}" data-set="${si}" aria-label="Weight">
+        placeholder="${cur.unit || state.unit}" value="${esc(s.weight)}" data-bind="weight" data-ex="${ei}" data-set="${si}" aria-label="Weight">
       <input class="${s.done ? 'set-done' : ''}" type="number" inputmode="numeric" min="0"
         placeholder="reps" value="${esc(s.reps)}" data-bind="reps" data-ex="${ei}" data-set="${si}" aria-label="Reps">
+      <input type="number" inputmode="decimal" min="1" max="10" step="0.5"
+        placeholder="RPE" value="${esc(s.rpe || '')}" data-bind="rpe" data-ex="${ei}" data-set="${si}" aria-label="RPE">
       <button class="check ${s.done ? 'done' : ''}" data-action="toggle-set" data-ex="${ei}" data-set="${si}" aria-label="Mark set done">✓</button>
     `).join('');
     return `
@@ -277,8 +666,9 @@ function viewSession() {
           <h3 class="grow">${esc(e.name)}</h3>
           <span class="muted small">${esc(e.target || '')}</span>
         </div>
+        <p class="muted small">${esc(previousText)}</p>
         <div class="sets">
-          <span class="head">Set</span><span class="head">${state.unit}</span><span class="head">Reps</span><span></span>
+          <span class="head">Set</span><span class="head">${cur.unit || state.unit}</span><span class="head">Reps</span><span class="head">RPE</span><span></span>
           ${rows}
         </div>
         <div class="row" style="margin-top:8px">
@@ -295,8 +685,10 @@ function viewSession() {
       <h2>${esc(cur.dayName)}</h2>
       <span class="muted small">started ${mins} min ago</span>
     </div>
+    ${isCindy ? `<div class="card cindy-score"><div class="eyebrow">20 MINUTE AMRAP · <strong id="amrap-time">${cur.cindyEnd ? fmtTime(Math.max(0, Math.ceil((cur.cindyEnd - Date.now()) / 1000))) : '20:00'}</strong></div><div class="form-inline"><label>Full rounds<input type="number" min="0" step="1" value="${esc(cur.cindyRounds ?? '')}" data-bind="cindy-rounds"></label><label>Additional reps<input type="number" min="0" max="29" step="1" value="${esc(cur.cindyExtraReps ?? '')}" data-bind="cindy-extra"></label></div><p class="muted small">Score = completed rounds of 5 pull-ups, 10 push-ups and 15 air squats, plus additional reps into the next round.</p></div>` : ''}
     ${cards}
     <button class="block" data-action="add-exercise">+ Add exercise</button>
+    <label class="session-notes">Session notes<textarea data-bind="session-notes" rows="3" placeholder="How did the session feel?">${esc(cur.notes || '')}</textarea></label>
     <div class="row" style="margin-top:12px">
       <button class="danger grow" data-action="discard">Discard</button>
       <button class="primary grow" data-action="finish">Finish workout</button>
@@ -376,11 +768,14 @@ function viewHistory() {
     const open = ui.expanded.has(s.id);
     const mins = s.end ? Math.max(1, Math.round((s.end - s.date) / 60000)) : null;
     const detail = open ? `
-      <ul class="plain" style="margin-top:10px">
+      ${/cindy/i.test(s.dayName) ? '' : `<ul class="plain" style="margin-top:10px">
         ${s.exercises.map((e) => `<li><span>${esc(e.name)}</span><span class="muted small">${
-          e.sets.map((set) => `${set.weight || 'BW'}×${set.reps}`).join(', ')
+          e.sets.map((set) => `${set.weight || 'BW'}${set.weight ? ` ${s.unit || state.unit}` : ''}×${set.reps}${set.rpe ? ` · RPE ${set.rpe}` : ''}${set.restSeconds ? ` · rest ${set.restSeconds}s` : ''}`).join(', ')
         }</span></li>`).join('')}
-      </ul>
+      </ul>`}
+      ${s.cindyRounds !== null && s.cindyRounds !== undefined ? `<p class="small">Cindy score: <b>${s.cindyRounds} rounds + ${s.cindyExtraReps || 0} reps</b></p>` : ''}
+      ${s.notes ? `<p class="muted small">${esc(s.notes)}</p>` : ''}
+      <button class="small" data-action="edit-session" data-id="${s.id}">Edit workout</button>
       <button class="small ghost danger" style="margin-top:8px" data-action="delete-session" data-id="${s.id}">Delete workout</button>
     ` : '';
     return `
@@ -408,26 +803,63 @@ function viewProgress() {
     <div class="stats">
       <div class="stat"><b>${sessions.length}</b><span>Workouts</span></div>
       <div class="stat"><b>${thisWeek}</b><span>Last 7 days</span></div>
-      <div class="stat"><b>${fmtNum(totalVolume)}</b><span>Total ${state.unit} lifted</span></div>
+      <div class="stat"><b>${fmtNum(totalVolume)}</b><span>External-load volume · ${state.unit}×reps</span></div>
     </div>`;
+  const measurements = [...state.measurements].sort((a, b) => a.date - b.date);
+  const firstMeasurement = measurements[0];
+  const currentMeasurement = measurements[measurements.length - 1];
+  const weightChange = firstMeasurement && currentMeasurement
+    ? Number(currentMeasurement.weight) - Number(firstMeasurement.weight)
+    : null;
+  const measurementSummary = measurements.length
+    ? `<div class="card"><h3>Body weight trend</h3><p class="muted small">First: ${firstMeasurement.weight} kg · Current: ${currentMeasurement.weight} kg${weightChange === null ? '' : ` · Change: ${weightChange > 0 ? '+' : ''}${weightChange.toFixed(1)} kg`}</p>${chart(measurements.map((item) => ({ date: item.date, value: Number(item.weight) })))}</div>`
+    : '<div class="card"><h3>Body weight trend</h3><p class="muted small">Add a measurement in Profile to start tracking your trend.</p></div>';
 
   const names = [...new Set(sessions.flatMap((s) => s.exercises.map((e) => e.name)))].sort();
   if (!names.length) {
-    return `<h2>Progress</h2>${stats}<div class="empty">Log a workout to see progress charts.</div>`;
+    return `<h2>Progress</h2>${stats}${measurementSummary}<div class="empty">Log a workout to see strength progress charts.</div>`;
   }
   if (!names.includes(ui.progressExercise)) ui.progressExercise = names[0];
   const name = ui.progressExercise;
 
+  if (/cindy/i.test(name)) {
+    const attempts = sessions.filter((session) => /cindy/i.test(session.dayName) && session.cindyRounds !== null && session.cindyRounds !== undefined);
+    if (attempts.length) {
+      const points = attempts.map((session) => ({
+        date: session.date,
+        value: num(session.cindyRounds) + num(session.cindyExtraReps) / 30,
+      }));
+      const best = attempts.reduce((record, session) => (
+        num(session.cindyRounds) * 30 + num(session.cindyExtraReps) >
+          num(record.cindyRounds) * 30 + num(record.cindyExtraReps)
+          ? session
+          : record
+      ), attempts[0]);
+      return `<h2>Progress</h2>${stats}<div class="card"><select data-bind="progress-ex" aria-label="Exercise">${names.map((exerciseName) => `<option ${exerciseName === name ? 'selected' : ''}>${esc(exerciseName)}</option>`).join('')}</select><p class="muted small">Cindy performance · completed rounds with remaining reps shown as a fraction of the next 30-rep round.</p>${chart(points)}<p class="small">Best: <b>${best.cindyRounds} rounds + ${best.cindyExtraReps || 0} reps</b> · ${attempts.length} attempt${attempts.length === 1 ? '' : 's'}</p></div>${measurementSummary}`;
+    }
+  }
+
   const points = [];
   let bestSet = null;
+  let bestSetUnit = state.unit;
+  let bestScore = -Infinity;
   for (const s of sessions) {
     const e = s.exercises.find((x) => x.name === name);
     if (!e) continue;
     const weighted = e.sets.some((set) => set.weight > 0);
-    const value = Math.max(...e.sets.map((set) => (weighted ? e1rm(set.weight, set.reps) : set.reps)));
+    const value = Math.max(...e.sets.map((set) => (
+      weighted ? e1rm(convertWeight(set.weight, s.unit || state.unit, state.unit), set.reps) : set.reps
+    )));
     points.push({ date: s.date, value, weighted });
     for (const set of e.sets) {
-      if (!bestSet || set.weight > bestSet.weight || (set.weight === bestSet.weight && set.reps > bestSet.reps)) bestSet = set;
+      const score = num(set.weight) > 0
+        ? e1rm(convertWeight(set.weight, s.unit || state.unit, state.unit), set.reps)
+        : num(set.reps);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSet = set;
+        bestSetUnit = s.unit || state.unit;
+      }
     }
   }
   const weighted = points.some((p) => p.weighted);
@@ -443,10 +875,11 @@ function viewProgress() {
       <p class="muted small" style="margin-top:10px">${label}</p>
       ${chart(points)}
       <p class="small" style="margin-top:8px">
-        Best set: <b>${bestSet.weight ? `${bestSet.weight} ${state.unit}` : 'BW'} × ${bestSet.reps}</b>
+        Best set: <b>${bestSet.weight ? `${Number(convertWeight(bestSet.weight, bestSetUnit, state.unit).toFixed(1))} ${state.unit}` : 'BW'} × ${bestSet.reps}</b>
         · Logged in ${points.length} workout${points.length === 1 ? '' : 's'}
       </p>
     </div>
+    ${measurementSummary}
   `;
 }
 
@@ -502,13 +935,59 @@ function viewSettings() {
   `;
 }
 
+async function loadProgressPhotos() {
+  const userId = currentUser.id;
+  ui.photosBusy = true;
+  try {
+    const { data, error } = await supabase.from('progress_photos')
+      .select('id, storage_path, captured_at, notes')
+      .eq('user_id', userId)
+      .order('captured_at', { ascending: false });
+    if (error) throw error;
+    const photos = await Promise.all((data || []).map(async (photo) => {
+      const { data: signed, error: signedError } = await supabase.storage
+        .from('progress-photos')
+        .createSignedUrl(photo.storage_path, 3600);
+      if (signedError) throw signedError;
+      return { ...photo, url: signed.signedUrl };
+    }));
+    if (!currentUser || currentUser.id !== userId) return;
+    ui.photos = photos;
+  } catch (error) {
+    if (currentUser && currentUser.id === userId) toast(`Could not load progress photos: ${error.message}`);
+  } finally {
+    ui.photosBusy = false;
+    ui.photosLoadedFor = userId;
+    render();
+  }
+}
+
 const VIEWS = {
-  today: viewToday, plans: viewPlans, history: viewHistory, progress: viewProgress, settings: viewSettings,
+  dashboard: viewDashboard, today: viewToday, plans: viewPlans, history: viewHistory,
+  nutrition: viewNutrition, progress: viewProgress, settings: viewProfile,
 };
 
 function render() {
-  $('#app').innerHTML = VIEWS[ui.tab]();
+  if (backendConfigured && (!currentUser || authMode === 'update-password')) {
+    $('#app').innerHTML = authBusy && !backendError
+      ? '<div class="empty">Connecting securely…</div>'
+      : viewAuth();
+    document.querySelectorAll('.tabs').forEach((nav) => { nav.hidden = true; });
+    return;
+  }
+  document.querySelectorAll('.tabs').forEach((nav) => { nav.hidden = false; });
+  const localNotice = !backendConfigured
+    ? '<div class="notice">Local-only mode: data stays in this browser. Add your Supabase URL and publishable key to <b>.env</b>, then run the SQL migration to enable accounts and cloud sync.</div>'
+    : '';
+  $('#app').innerHTML = localNotice + (!state.profile ? viewOnboarding() : VIEWS[ui.tab]());
+  if (state.current && /cindy/i.test(state.current.dayName)) startAmrapTimer();
+  if (backendError && currentUser) {
+    $('#app').insertAdjacentHTML('afterbegin', `<div class="notice error">${esc(backendError)}</div>`);
+  }
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === ui.tab));
+  if (currentUser && ui.tab === 'settings' && ui.photosLoadedFor !== currentUser.id && !ui.photosBusy) {
+    loadProgressPhotos();
+  }
 }
 
 /* ---------- Actions ---------- */
@@ -516,10 +995,24 @@ const cur = () => state.current;
 
 const actions = {
   tab: (el) => { ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); },
+  'auth-mode': (el) => { authMode = el.dataset.mode; backendError = ''; render(); },
+  logout: async () => {
+    if (!confirm('Sign out of FORMA?')) return;
+    clearTimeout(saveTimer);
+    const { error } = await supabase.auth.signOut();
+    if (error) { backendError = error.message; render(); return; }
+    currentUser = null;
+    state = defaultState();
+    ui.photos = [];
+    ui.photosLoadedFor = null;
+    render();
+  },
 
   'pick-day': (el) => { ui.selectedDay = Number(el.dataset.i); render(); },
   start: () => {
+    if (state.current) { ui.tab = 'today'; render(); return; }
     const plan = activePlan();
+    if (!plan || !plan.days.length) { toast('Add a workout day before starting.'); return; }
     const idx = ui.selectedDay ?? (state.nextDay[plan.id] || 0) % plan.days.length;
     startWorkout(plan, idx);
     render();
@@ -528,6 +1021,7 @@ const actions = {
   'toggle-set': (el) => {
     const set = cur().exercises[el.dataset.ex].sets[el.dataset.set];
     set.done = !set.done;
+    if (set.done) set.restSeconds = state.restSeconds;
     save();
     render();
     if (set.done && state.restSeconds > 0) startRest(state.restSeconds);
@@ -535,7 +1029,7 @@ const actions = {
   'add-set': (el) => {
     const sets = cur().exercises[el.dataset.ex].sets;
     const last = sets[sets.length - 1];
-    sets.push({ weight: last ? last.weight : '', reps: last ? last.reps : '', done: false });
+    sets.push({ weight: last ? last.weight : '', reps: last ? last.reps : '', rpe: '', restSeconds: state.restSeconds, done: false });
     save(); render();
   },
   'remove-set': (el) => {
@@ -555,7 +1049,13 @@ const actions = {
     const last = lastPerformance(name);
     cur().exercises.push({
       name, target: '',
-      sets: [0, 1, 2].map(() => ({ weight: last ? last.weight : '', reps: last ? last.reps : '', done: false })),
+      sets: [0, 1, 2].map(() => ({
+        weight: last && num(last.weight) > 0 ? Number(convertWeight(last.weight, last.unit, cur().unit || state.unit).toFixed(2)) : '',
+        reps: last ? last.reps : '',
+        rpe: '',
+        restSeconds: state.restSeconds,
+        done: false,
+      })),
     });
     save(); render();
   },
@@ -563,6 +1063,7 @@ const actions = {
     if (!confirm('Discard this workout? Nothing will be saved.')) return;
     state.current = null;
     stopRest();
+    stopAmrapTimer();
     save(); render();
   },
   finish: () => finishWorkout(),
@@ -637,6 +1138,103 @@ const actions = {
     state.sessions = state.sessions.filter((s) => s.id !== el.dataset.id);
     save(); render();
   },
+  'edit-session': (el) => {
+    const session = state.sessions.find((item) => item.id === el.dataset.id);
+    if (!session) return;
+    state.current = {
+      id: session.id, planId: session.planId, dayIdx: 0, dayName: session.dayName,
+      start: Date.now(), date: session.date, unit: session.unit || state.unit,
+      editingSessionId: session.id, notes: session.notes || '',
+      cindyEnd: null,
+      cindyRounds: session.cindyRounds ?? '',
+      cindyExtraReps: session.cindyExtraReps ?? '',
+      exercises: session.exercises.map((exercise) => ({
+        name: exercise.name, target: '',
+        sets: exercise.sets.map((set) => ({ ...set, restSeconds: set.restSeconds || 0, done: true })),
+      })),
+    };
+    ui.tab = 'today';
+    save(); render();
+  },
+
+  'search-food': (form) => searchFoods(form.querySelector('[name="query"]').value.trim()),
+  'log-food': (el) => {
+    const product = ui.foodResults[Number(el.dataset.result)];
+    if (!product) return;
+    const n = product.nutriments;
+    const grams = Math.max(1, num($('#food-grams').value) || 100);
+    const factor = grams / 100;
+    const calories = Number(n['energy-kcal_100g'] ?? n['energy-kcal_value']) || 0;
+    state.foodEntries.push({
+      id: uid(), date: $('#nutrition-date').value, meal: $('#food-meal').value,
+      name: product.product_name, grams: Math.round(grams),
+      calories: calories * factor, protein: (Number(n.proteins_100g) || 0) * factor,
+      carbs: (Number(n.carbohydrates_100g) || 0) * factor, fat: (Number(n.fat_100g) || 0) * factor,
+      source: 'Open Food Facts',
+    });
+    save(); render(); toast('Food added');
+  },
+  'delete-food': (el) => {
+    if (!confirm('Remove this food entry from your log?')) return;
+    state.foodEntries = state.foodEntries.filter((entry) => entry.id !== el.dataset.id);
+    save(); render();
+  },
+  'edit-food': (el) => {
+    const entry = state.foodEntries.find((item) => item.id === el.dataset.id);
+    if (!entry) return;
+    const answer = prompt(`Update quantity in grams for ${entry.name}:`, String(entry.grams));
+    if (answer === null) return;
+    const grams = Number(answer);
+    if (!Number.isFinite(grams) || grams <= 0 || grams > 5000) {
+      toast('Enter a quantity from 1 to 5000 grams.');
+      return;
+    }
+    const scale = grams / entry.grams;
+    ['calories', 'protein', 'carbs', 'fat'].forEach((key) => { entry[key] *= scale; });
+    entry.grams = grams;
+    save(); render(); toast('Food entry updated');
+  },
+  'save-meal': (el) => {
+    const items = dayFoods($('#nutrition-date').value).filter((entry) => entry.meal === el.dataset.meal);
+    if (!items.length) return;
+    const name = prompt('Name this saved meal:', el.dataset.meal);
+    if (!name || !name.trim()) return;
+    state.savedMeals.push({
+      id: uid(), name: name.trim(), meal: el.dataset.meal,
+      items: items.map(({ name: foodName, grams, calories, protein, carbs, fat, source }) => ({ name: foodName, grams, calories, protein, carbs, fat, source })),
+    });
+    save(); render(); toast('Meal saved');
+  },
+  'use-saved-meal': (el) => {
+    const meal = state.savedMeals.find((item) => item.id === el.dataset.id);
+    if (!meal) return;
+    const date = $('#nutrition-date').value;
+    state.foodEntries.push(...meal.items.map((item) => ({
+      ...clone(item), id: uid(), date, meal: meal.meal || 'Snack',
+    })));
+    save(); render(); toast('Saved meal added to your log');
+  },
+  'delete-saved-meal': (el) => {
+    if (!confirm('Delete this saved meal?')) return;
+    state.savedMeals = state.savedMeals.filter((item) => item.id !== el.dataset.id);
+    save(); render();
+  },
+  'delete-photo': async (el) => {
+    if (!confirm('Permanently delete this progress photo?')) return;
+    const userId = currentUser.id;
+    const { error: storageError } = await supabase.storage
+      .from('progress-photos')
+      .remove([el.dataset.path]);
+    if (storageError) { toast(`Could not delete photo: ${storageError.message}`); return; }
+    const { error } = await supabase.from('progress_photos')
+      .delete()
+      .eq('id', el.dataset.id)
+      .eq('user_id', userId);
+    if (error) { toast(`Photo file deleted, but its record could not be removed: ${error.message}`); return; }
+    ui.photosLoadedFor = null;
+    ui.photos = [];
+    render(); toast('Progress photo deleted');
+  },
 
   export: () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -647,18 +1245,54 @@ const actions = {
     URL.revokeObjectURL(a.href);
   },
   import: () => $('#import-file').click(),
-  reset: () => {
-    if (!confirm('Delete ALL plans and workout history? This cannot be undone.')) return;
+  reset: async () => {
+    if (!confirm('Delete all workout, nutrition, profile, measurement, and progress-photo data? This cannot be undone.')) return;
+    if (currentUser) {
+      const { data: photos, error: photoLoadError } = await supabase.from('progress_photos')
+        .select('storage_path')
+        .eq('user_id', currentUser.id);
+      if (photoLoadError) { toast(`Could not reset photo data: ${photoLoadError.message}`); return; }
+      if (photos.length) {
+        const { error } = await supabase.storage.from('progress-photos')
+          .remove(photos.map((photo) => photo.storage_path));
+        if (error) { toast(`Could not delete progress photos: ${error.message}`); return; }
+      }
+      const { error: photosError } = await supabase.from('progress_photos')
+        .delete()
+        .eq('user_id', currentUser.id);
+      if (photosError) { toast(`Could not remove photo records: ${photosError.message}`); return; }
+      const { error: profileError } = await supabase.from('profiles')
+        .delete()
+        .eq('user_id', currentUser.id);
+      if (profileError) { toast(`Could not remove profile: ${profileError.message}`); return; }
+    }
     state = defaultState();
     stopRest();
+    stopAmrapTimer();
+    ui.photos = [];
+    ui.photosLoadedFor = null;
     save(); render();
-    toast('Everything reset');
+    toast('All app data reset');
   },
 };
 
 const binds = {
   weight: (el) => { cur().exercises[el.dataset.ex].sets[el.dataset.set].weight = el.value; save(); },
   reps: (el) => { cur().exercises[el.dataset.ex].sets[el.dataset.set].reps = el.value; save(); },
+  rpe: (el) => { cur().exercises[el.dataset.ex].sets[el.dataset.set].rpe = el.value; save(); },
+  'session-notes': (el) => { cur().notes = el.value; save(); },
+  'cindy-rounds': (el) => {
+    cur().cindyRounds = el.value;
+    const scoreSet = cur().exercises.find((exercise) => /cindy/i.test(exercise.name))?.sets[0];
+    if (scoreSet) { scoreSet.reps = el.value; scoreSet.done = el.value !== ''; }
+    save();
+  },
+  'cindy-extra': (el) => {
+    cur().cindyExtraReps = el.value;
+    const scoreSet = cur().exercises.find((exercise) => /cindy/i.test(exercise.name))?.sets[0];
+    if (scoreSet) scoreSet.done = cur().cindyRounds !== '' && el.value !== '';
+    save();
+  },
   'ed-plan-name': (el) => { ui.editingPlan.name = el.value; },
   'ed-day-name': (el) => { ui.editingPlan.days[el.dataset.day].name = el.value; },
   'ed-ex-name': (el) => { ui.editingPlan.days[el.dataset.day].exercises[el.dataset.x].name = el.value; },
@@ -667,11 +1301,180 @@ const binds = {
   'progress-ex': (el) => { ui.progressExercise = el.value; render(); },
   unit: (el) => { state.unit = el.value; save(); },
   rest: (el) => { state.restSeconds = Math.max(0, parseInt(el.value, 10) || 0); save(); },
+  'activity-level': (el) => { state.activityLevel = num(el.value); save(); render(); },
+  'nutrition-date': () => render(),
 };
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
   if (el && !el.disabled && actions[el.dataset.action]) actions[el.dataset.action](el);
+});
+
+document.addEventListener('submit', async (e) => {
+  const form = e.target;
+  if (form.id === 'auth-form') {
+    e.preventDefault();
+    const formData = new FormData(form);
+    authBusy = true;
+    backendError = '';
+    render();
+    try {
+      if (authMode === 'update-password') {
+        const { error } = await supabase.auth.updateUser({ password: String(formData.get('password')) });
+        if (error) throw error;
+        const { error: signOutError } = await supabase.auth.signOut();
+        if (signOutError) throw signOutError;
+        currentUser = null;
+        state = defaultState();
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        authMode = 'login';
+        backendError = 'Your password has been updated. Sign in with your new password.';
+      } else if (authMode === 'recovery') {
+        const { error } = await supabase.auth.resetPasswordForEmail(String(formData.get('email')), {
+          redirectTo: window.location.href,
+        });
+        if (error) throw error;
+        backendError = 'If that account exists, a password reset email has been sent.';
+      } else if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email: String(formData.get('email')),
+          password: String(formData.get('password')),
+          options: {
+            emailRedirectTo: new URL(import.meta.env.BASE_URL, window.location.origin).toString(),
+          },
+        });
+        if (error) throw error;
+        if (data.session) {
+          currentUser = data.user;
+          state = defaultState();
+          ui.photos = [];
+          ui.photosLoadedFor = null;
+        } else {
+          backendError = 'Account created. Check your email to confirm the account, then sign in.';
+          authMode = 'login';
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: String(formData.get('email')),
+          password: String(formData.get('password')),
+        });
+        if (error) throw error;
+        currentUser = data.user;
+        ui.photos = [];
+        ui.photosLoadedFor = null;
+      }
+    } catch (error) {
+      backendError = error.message || 'Authentication failed. Please try again.';
+    } finally {
+      authBusy = false;
+      render();
+    }
+    if (currentUser) await loadCloudState();
+    return;
+  }
+  if (form.id === 'profile-form') {
+    e.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    const age = num(values.age);
+    const height = num(values.height);
+    const weight = num(values.weight);
+    if (age < 13 || age > 100 || height < 100 || height > 250 || weight < 30 || weight > 300) {
+      toast('Check age, height, and weight values.');
+      return;
+    }
+    const isNewProfile = !state.profile;
+    state.profile = {
+      name: String(values.name).trim(), age, gender: values.gender, height, weight,
+      goal: values.goal, experience: values.experience, frequency: values.frequency,
+      pullups: num(values.pullups), pushups: num(values.pushups), dips: num(values.dips),
+      diet: String(values.diet || '').trim(), equipment: String(values.equipment || '').trim(),
+    };
+    if (isNewProfile && !state.measurements.length) {
+      state.measurements.push({ id: uid(), date: Date.now(), weight, waist: null });
+    }
+    save();
+    ui.tab = 'dashboard';
+    render();
+    toast('Profile saved');
+    return;
+  }
+  if (form.id === 'food-search-form') {
+    e.preventDefault();
+    await searchFoods(form.querySelector('[name="query"]').value.trim());
+    return;
+  }
+  if (form.id === 'custom-food-form') {
+    e.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    const grams = Math.max(1, num(values.grams));
+    const factor = grams / 100;
+    const food = {
+      id: uid(), name: String(values.name).trim(),
+      calories: num(values.calories), protein: num(values.protein), carbs: num(values.carbs), fat: num(values.fat),
+    };
+    state.customFoods.push(food);
+    state.foodEntries.push({
+      id: uid(), date: $('#nutrition-date').value, meal: values.meal, name: food.name, grams,
+      calories: food.calories * factor, protein: food.protein * factor, carbs: food.carbs * factor, fat: food.fat * factor,
+      source: 'Custom food estimate',
+    });
+    save(); render(); toast('Custom food saved and logged');
+    return;
+  }
+  if (form.id === 'meal-plan-form') {
+    e.preventDefault();
+    const formData = new FormData(form);
+    state.mealPlan = Object.fromEntries(['Breakfast', 'Lunch', 'Dinner', 'Snack']
+      .map((slot) => [slot, String(formData.get(slot) || '')]));
+    save(); render(); toast('Meal plan updated');
+    return;
+  }
+  if (form.id === 'measurement-form') {
+    e.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    const weight = num(values.weight);
+    if (weight < 30 || weight > 300) { toast('Enter a body weight between 30 and 300 kg.'); return; }
+    state.measurements.push({ id: uid(), date: Date.now(), weight, waist: num(values.waist) || null });
+    state.profile.weight = weight;
+    save(); render(); toast('Measurement saved');
+    return;
+  }
+  if (form.id === 'photo-form') {
+    e.preventDefault();
+    const file = form.querySelector('input[name="photo"]').files[0];
+    if (!currentUser || !file) { toast('Sign in and choose a photo to upload.'); return; }
+    const extensions = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+    const extension = extensions[file.type];
+    if (!extension || file.size > 10 * 1024 * 1024) {
+      toast('Choose a JPG, PNG, or WebP image smaller than 10 MB.');
+      return;
+    }
+    const userId = currentUser.id;
+    const path = `${userId}/${uid()}.${extension}`;
+    const notes = String(new FormData(form).get('notes') || '').trim();
+    const { error: uploadError } = await supabase.storage.from('progress-photos').upload(path, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+    if (uploadError) { toast(`Photo upload failed: ${uploadError.message}`); return; }
+    const { error: recordError } = await supabase.from('progress_photos').insert({
+      user_id: userId,
+      storage_path: path,
+      captured_at: new Date().toISOString().slice(0, 10),
+      notes,
+    });
+    if (recordError) {
+      const { error: cleanupError } = await supabase.storage.from('progress-photos').remove([path]);
+      toast(cleanupError
+        ? `Photo record failed: ${recordError.message}. Cleanup also failed: ${cleanupError.message}`
+        : `Photo record failed: ${recordError.message}`);
+      return;
+    }
+    ui.photosLoadedFor = null;
+    ui.photos = [];
+    render();
+    toast('Private progress photo uploaded');
+  }
 });
 
 document.addEventListener('input', (e) => {
@@ -681,6 +1484,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const fn = binds[e.target.dataset.bind];
   if (fn && e.target.tagName === 'SELECT') fn(e.target);
+  if (e.target.dataset.bind === 'nutrition-date') render();
 
   if (e.target.id === 'import-file' && e.target.files[0]) {
     const reader = new FileReader();
@@ -700,4 +1504,58 @@ document.addEventListener('change', (e) => {
   }
 });
 
-render();
+async function loadCloudState() {
+  if (!supabase || !currentUser) return;
+  authBusy = true;
+  render();
+  const { data, error } = await supabase.from('user_app_data')
+    .select('payload')
+    .eq('user_id', currentUser.id)
+    .maybeSingle();
+  if (error) {
+    backendError = `Could not load your cloud data: ${error.message}`;
+  } else if (data && data.payload && typeof data.payload === 'object') {
+    state = { ...defaultState(), ...data.payload };
+    localStorage.setItem(`${STORAGE_KEY}:${currentUser.id}`, JSON.stringify(state));
+    backendError = '';
+  } else {
+    state = defaultState();
+  }
+  authBusy = false;
+  render();
+}
+
+async function initializeAuth() {
+  if (!supabase) { render(); return; }
+  authBusy = true;
+  render();
+  const { data, error } = await supabase.auth.getSession();
+  if (error) {
+    backendError = error.message;
+    authBusy = false;
+    render();
+    return;
+  }
+  currentUser = data.session ? data.session.user : null;
+  ui.photos = [];
+  ui.photosLoadedFor = null;
+  if (currentUser) await loadCloudState();
+  else { authBusy = false; render(); }
+  supabase.auth.onAuthStateChange((_event, session) => {
+    const user = session ? session.user : null;
+    if (user && (!currentUser || currentUser.id !== user.id)) {
+      currentUser = user;
+      ui.photos = [];
+      ui.photosLoadedFor = null;
+      loadCloudState();
+    } else if (!user && currentUser) {
+      currentUser = null;
+      state = defaultState();
+      ui.photos = [];
+      ui.photosLoadedFor = null;
+      render();
+    }
+  });
+}
+
+initializeAuth();

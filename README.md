@@ -1,27 +1,56 @@
-# Workout Program
+# FORMA — Training & Nutrition
 
-A simple, mobile-friendly workout planner and tracker. It runs in the browser with no installation, build step, or account.
+FORMA is a responsive calisthenics training and nutrition tracker that builds on the original no-build workout planner. It now uses Vite for local development and Supabase Auth/Postgres for optional private, cross-device accounts.
 
-## Features
+## Run locally
 
-- **Training plans:** four ready-made plans (Beginner Full Body, Push/Pull/Legs, Upper/Lower, Home Bodyweight). You can also create, edit, and duplicate your own.
-- **Workout logging:** enter weight and reps for each set and tick each set when it's done. The app fills in the weight you used last time, and you can add or remove sets and exercises during a workout.
-- **Rest timer:** starts automatically when you tick a set. You can add 15 seconds or skip it.
-- **Rotation:** after each workout the plan moves to the next day automatically.
-- **History:** every finished workout with its duration, set count, and total volume.
-- **Progress:** workout counts, total weight lifted, and a trend chart for each exercise (estimated one-rep max, or best reps for bodyweight moves).
-- **Settings:** kg/lb units, rest duration, and JSON backup export/import.
+1. Install Node.js 20 or newer.
+2. Install project dependencies:
 
-## Running it
+   ```sh
+   npm install
+   ```
 
-Open `index.html` in any modern browser, or host the folder on GitHub Pages or any static host.
+3. Copy `.env.example` to `.env` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from your Supabase project's API settings. The publishable/anon key is intended for browser use. **Never use a service-role or secret key in this app.**
+4. In the Supabase SQL Editor, run [`supabase/migrations/001_init.sql`](supabase/migrations/001_init.sql).
+5. In Supabase Authentication settings, enable email/password sign-in and set the local and deployed app URLs as allowed redirect URLs.
+6. Start the app:
 
-Your data is stored only in the browser's `localStorage`. Use **Settings → Export backup** to move it to another device.
+   ```sh
+   npm run dev
+   ```
 
-## Files
+   Use `npm run build` to create the production bundle in `dist/`.
 
-| File | Purpose |
-| --- | --- |
-| `index.html` | Page shell and bottom navigation |
-| `styles.css` | Dark, mobile-first styling |
-| `app.js` | All app logic: plans, logging, timer, history, charts |
+Without Supabase credentials, the app opens in local-only mode. Local mode is for trying the interface; it does not provide account isolation, cloud persistence, or secure multi-user storage.
+
+## Publish with GitHub Pages
+
+The repository's Pages workflow builds and deploys the app when changes are pushed to `main`. For a free GitHub plan, the repository must be public; the deployed site and source code are publicly reachable. Supabase user records remain protected by the database's RLS policies.
+
+1. In GitHub, open **Settings → Secrets and variables → Actions → Variables** and add:
+   - `VITE_SUPABASE_URL` — the Supabase project URL.
+   - `VITE_SUPABASE_ANON_KEY` — the Supabase publishable key. Never use a service-role or secret key.
+2. Under **Settings → Pages**, set the source to **GitHub Actions**.
+3. In Supabase **Authentication → URL Configuration**, set the site URL to `https://yahiaawad04-dot.github.io/workout-program/` and allow that exact URL as a redirect.
+4. Push to `main` and wait for the **Deploy to GitHub Pages** workflow to finish. The site will be at `https://yahiaawad04-dot.github.io/workout-program/`.
+
+## What's implemented
+
+- Supabase email/password registration, sign-in, sign-out, session restoration, and password reset.
+- First-use profile onboarding and editable profile, equipment, goals, experience, training maxes, and dietary preferences.
+- Starter push, pull, strength/skill, and 20-minute Cindy workouts; editable plans and exercises.
+- Set logging with external weight, reps, RPE, notes, rest timer, workout editing/deletion, and history.
+- Conservative, history-based next-set suggestions and exercise progress charts.
+- Cindy rounds plus additional reps tracking.
+- Mifflin–St Jeor BMR/TDEE estimates, goal-adjusted calorie and macro targets, Open Food Facts search, custom foods, meal logging/editing, and saved meals.
+- Body-weight/waist logging, a first-to-current body-weight trend chart, and private progress-photo uploads.
+- Per-user cloud state in `user_app_data`, a profile row in `profiles`, and row-level security policies for all user-owned tables in the migration.
+
+Food search values come from Open Food Facts product labels. Custom-food values are user-entered estimates. Energy and macro goals are estimates, not medical advice.
+
+## Data and security notes
+
+- The Supabase browser client only receives the project URL and publishable/anon key; authorization is enforced by Postgres RLS.
+- The app's current client persists its full editable planner state as a JSON document in `user_app_data` for simple, atomic restoration across devices. Profile fields use `profiles`; progress images use a private Supabase Storage bucket and owner-scoped `progress_photos` metadata. The migration also defines relational workout, set, food, measurement, recommendation, meal, and personal-record tables with user-scoped RLS; those normalized tables are available for the next data-model migration but are not yet the app's active write path.
+- Local-only state uses browser storage and is not private from other people using the same browser profile. Do not enter sensitive data in local mode.
