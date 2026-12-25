@@ -40,9 +40,9 @@ The repository's Pages workflow builds and deploys the app when changes are push
 - Supabase email/password registration, sign-in, sign-out, session restoration, and password reset.
 - First-use profile onboarding and editable profile, equipment, goals, experience, training maxes, and dietary preferences.
 - Starter push, pull, strength/skill, and 20-minute Cindy workouts; editable plans and exercises.
-- Set logging with external weight, reps, RPE, notes, rest timer, workout editing/deletion, and history.
+- One-tap set logging that starts from your last workout, added weight, a simple effort rating (or per-set RPE, optional in Profile), notes, rest timer, workout editing/deletion, and history.
 - Conservative, history-based next-set suggestions and exercise progress charts.
-- Cindy rounds plus additional reps tracking.
+- Cindy screen with a 20-minute clock and a round counter.
 - Mifflin–St Jeor BMR/TDEE estimates, goal-adjusted calorie and macro targets, Open Food Facts search, custom foods, meal logging/editing, and saved meals.
 - Body-weight/waist logging, a first-to-current body-weight trend chart, and private progress-photo uploads.
 - Per-user cloud state in `user_app_data`, a profile row in `profiles`, and row-level security policies for all user-owned tables in the migration.
